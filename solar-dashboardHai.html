@@ -90,9 +90,9 @@
 </div>
 
 <div class="chart-card" style="margin-bottom:1.5rem">
-  <h2>Letzte 7 Tage – Ertrag, Netzbezug, Einspeisung &amp; Autarkie</h2>
+  <h2>Rollierende 12 Monate + Vorjahresvergleich – Ertrag, Netzbezug, Einspeisung &amp; Autarkie</h2>
   <div class="chart-wrap" style="height:270px"><canvas id="barChart"></canvas></div>
-  <div class="sub">Tageswerte werden aus den Gesamtzählerständen berechnet. Fehlt eine Messung genau zum Tagesbeginn, wird ein zeitnaher Messwert verwendet (maximal 2 Stunden Abstand).</div>
+  <div class="sub">Monatssummen aus den Gesamtzählerständen. Enthalten sind die letzten 12 Monate einschließlich des laufenden Monats sowie derselbe Vergleichsmonat des Vorjahres. * = Teilmonat ab dem ersten verfügbaren gemeinsamen Messzeitpunkt bzw. bis zum letzten verfügbaren Messwert. Der aktuelle Monat ist ein laufender Zwischenstand.</div>
 </div>
 </main>
 
@@ -111,6 +111,9 @@ const CONFIG = {
 };
 const OSM_BASE = 'https://api.opensensemap.org';
 let lineChart, donutChart, barChart;
+let yearBoundaryCache = null;
+let yearBoundaryCachePromise = null;
+const monthRangeCache = new Map();
 let verlaufMode = 'momentan';
 let sensorCache = {};
 let fetchInProgress = false;
@@ -210,17 +213,11 @@ function setDailyCard(id,noteId,result) {
 }
 async function fetchTodayAndWeek() {
   const now=new Date(), today=dayStart(now), from=addDays(today,-6), end=addDays(today,1);
-  // Include a two-hour margin on both ends so a reading close to midnight can be used.
   const queryFrom=new Date(from.getTime()-CONFIG.midnightFallbackHours*3600000);
   const queryTo=new Date(end.getTime()+CONFIG.midnightFallbackHours*3600000);
-  // Wochenhistorie und heutige Mitternachtswerte getrennt laden. So kann eine
-  // API-Antwortbegrenzung der längeren Wochenabfrage den Tagesstart nicht abschneiden.
   const todayQueryFrom=new Date(today.getTime()-CONFIG.midnightFallbackHours*3600000);
   const todayQueryTo=now;
-  const [yieldPts,importPts,exportPts,todayYieldPts,todayImportPts,todayExportPts]=await Promise.all([
-    fetchSensorRange(CONFIG.sensorYieldTotal,queryFrom,queryTo),
-    fetchSensorRange(CONFIG.sensorGridTotal,queryFrom,queryTo),
-    fetchSensorRange(CONFIG.sensorGridRet,queryFrom,queryTo),
+  const [todayYieldPts,todayImportPts,todayExportPts]=await Promise.all([
     fetchSensorRange(CONFIG.sensorYieldTotal,todayQueryFrom,todayQueryTo),
     fetchSensorRange(CONFIG.sensorGridTotal,todayQueryFrom,todayQueryTo),
     fetchSensorRange(CONFIG.sensorGridRet,todayQueryFrom,todayQueryTo)
@@ -235,10 +232,8 @@ async function fetchTodayAndWeek() {
   let consumption=null,saved=null,autarky=0;
   if(todayYield.value!=null&&todayImport.value!=null&&todayExport.value!=null) {
     consumption=Math.max(0,todayYield.value+todayImport.value-todayExport.value);
-    // Bei Quasi-Nulleinspeisung zählt nur selbst genutzter PV-Strom:
-    // Eigenverbrauch PV = WR-Ertrag - Netzeinspeisung.
-    const selfUse=Math.max(0, todayYield.value - todayExport.value);
-    saved=selfUse * CONFIG.strompreis;
+    const selfUse=Math.max(0,todayYield.value-todayExport.value);
+    saved=selfUse*CONFIG.strompreis;
     autarky=consumption>0?Math.min(100,selfUse/consumption*100):0;
   }
   setText('v-cons-day',consumption==null?'—':fmt(consumption));
@@ -246,22 +241,141 @@ async function fetchTodayAndWeek() {
   setText('autarkie-pct',consumption==null?'—':Math.round(autarky)+'%');
   setText('autarkie-note',consumption==null?'Für den Autarkiegrad fehlen Tageswerte.':'Berechnet aus selbst genutztem Solarstrom und Gesamtverbrauch.');
   updateDonut(autarky);
+  await fetchRollingYear(now);
+}
+function monthStart(date,offset=0) {
+  const p=berlinParts(date), d=new Date(Date.UTC(p.year,p.month-1+offset,1));
+  return berlinMidnight(d.getUTCFullYear(),d.getUTCMonth()+1,1);
+}
+function monthLabel(date) {
+  return date.toLocaleDateString('de-DE',{timeZone:DASHBOARD_TZ,month:'short',year:'2-digit'});
+}
+async function fetchBoundary(sensorId,boundary) {
+  const margin=CONFIG.midnightFallbackHours*3600000;
+  const pts=await fetchSensorRange(sensorId,new Date(boundary.getTime()-margin),new Date(boundary.getTime()+margin));
+  return boundaryValue(pts,boundary);
+}
+async function fetchMonthRangeCached(sensorId,start,end) {
+  const key=`${sensorId}|${start.toISOString()}|${end.toISOString()}`;
+  if(!monthRangeCache.has(key)) {
+    const request=(async()=>{
+      // In höchstens 14-Tage-Blöcke teilen: So bleiben die API-Abfragen sicher
+      // unter dem Ein-Monats-Limit und deutlich unter der 10.000-Punkte-Grenze.
+      const points=[];
+      const chunkMs=14*24*60*60*1000;
+      for(let from=new Date(start);from<end;) {
+        const to=new Date(Math.min(from.getTime()+chunkMs,end.getTime()));
+        points.push(...await fetchSensorRange(sensorId,from,to));
+        from=to;
+      }
+      const unique=new Map(points.map(p=>[`${p.t.getTime()}|${p.v}`,p]));
+      return [...unique.values()].sort((a,b)=>a.t-b.t);
+    })().catch(error=>{monthRangeCache.delete(key);throw error;});
+    monthRangeCache.set(key,request);
+  }
+  return monthRangeCache.get(key);
+}
+function pointAtOrBefore(points,target,maxHours=CONFIG.midnightFallbackHours) {
+  let best=null;
+  for(const p of points) if(p.t<=target && (!best || p.t>best.t)) best=p;
+  return best && target-best.t<=maxHours*3600000 ? best : null;
+}
+async function getRollingYearBoundaries() {
+  if(yearBoundaryCache) return yearBoundaryCache;
+  if(yearBoundaryCachePromise) return yearBoundaryCachePromise;
+  yearBoundaryCachePromise=(async()=>{
+    const now=new Date(), first=monthStart(now,-12);
+    const boundaries=Array.from({length:13},(_,i)=>monthStart(first,i));
+    const sensors=[CONFIG.sensorYieldTotal,CONFIG.sensorGridTotal,CONFIG.sensorGridRet];
+    const result={};
+    // Kleine Abfragen an den Monatswechseln; fehlende Grenzen werden unten
+    // gezielt mit den Messungen des betreffenden Monats ergänzt.
+    for(const sensorId of sensors) {
+      result[sensorId]=[];
+      for(let i=0;i<boundaries.length;i+=4) {
+        const batch=boundaries.slice(i,i+4);
+        const values=await Promise.all(batch.map(b=>fetchBoundary(sensorId,b)));
+        result[sensorId].push(...values);
+      }
+    }
+    yearBoundaryCache={boundaries,result};
+    return yearBoundaryCache;
+  })().finally(()=>{yearBoundaryCachePromise=null;});
+  return yearBoundaryCachePromise;
+}
+async function fetchRollingYear(now=new Date()) {
+  const {boundaries,result}=await getRollingYearBoundaries();
+  const sensorIds=[CONFIG.sensorYieldTotal,CONFIG.sensorGridTotal,CONFIG.sensorGridRet];
+  const live={
+    [CONFIG.sensorYieldTotal]:counterVal(CONFIG.sensorYieldTotal),
+    [CONFIG.sensorGridTotal]:counterVal(CONFIG.sensorGridTotal),
+    [CONFIG.sensorGridRet]:counterVal(CONFIG.sensorGridRet)
+  };
   const labels=[],yields=[],imports=[],exports=[],autarkies=[];
-  for(let i=0;i<7;i++) {
-    const d=addDays(from,i), next=addDays(d,1);
-    labels.push(dayLabel(d));
-    const isToday=d.getTime()===today.getTime();
-    const y=isToday?todayYield:dailyDelta(yieldPts,d);
-    const im=isToday?todayImport:dailyDelta(importPts,d);
-    const ex=isToday?todayExport:dailyDelta(exportPts,d);
-    yields.push(y.value==null?null:y.value);
-    imports.push(im.value==null?null:im.value);
-    exports.push(ex.value==null?null:ex.value);
-    if(y.value==null||im.value==null||ex.value==null) autarkies.push(null);
+  for(let i=0;i<13;i++) {
+    const start=boundaries[i], end= i===12 ? now : boundaries[i+1];
+    const isCurrent=i===12;
+    let monthPoints=null;
+    const startMissing=sensorIds.some(id=>!result[id][i]);
+    const endMissing=!isCurrent && sensorIds.some(id=>!result[id][i+1]);
+    const liveMissing=isCurrent && sensorIds.some(id=>live[id]==null);
+
+    // Falls ein Monatsgrenzwert fehlt (z.B. weil die Aufzeichnung erst mitten
+    // im Oktober begann), laden wir genau diesen Kalendermonat. So finden wir
+    // den ersten bzw. letzten vorhandenen Zählerstand statt den Monat zu verwerfen.
+    if(startMissing || endMissing || liveMissing) {
+      monthPoints={};
+      const series=await Promise.all(sensorIds.map(id=>fetchMonthRangeCached(id,start,end)));
+      sensorIds.forEach((id,index)=>monthPoints[id]=series[index]);
+    }
+
+    // Bei einem Teilmonat einen gemeinsamen Startzeitpunkt verwenden, sofern
+    // alle drei Zähler Daten liefern. Das hält die Autarkieberechnung zeitlich
+    // möglichst konsistent, auch wenn die Sensoren leicht versetzt starteten.
+    let commonPartialStart=null;
+    if(startMissing && monthPoints) {
+      const firstPoints=sensorIds.map(id=>monthPoints[id][0]).filter(Boolean);
+      if(firstPoints.length===sensorIds.length) {
+        commonPartialStart=new Date(Math.max(...firstPoints.map(p=>p.t.getTime())));
+      }
+    }
+
+    const values=[];
+    let monthPartial=isCurrent;
+    for(const id of sensorIds) {
+      let a=result[id][i];
+      let b=isCurrent
+        ? (live[id]==null?null:{value:live[id],point:{t:now,v:live[id]},method:'Aktueller Zählerstand'})
+        : result[id][i+1];
+      const pts=monthPoints?.[id]||[];
+
+      if(startMissing && pts.length) {
+        let firstForPeriod=null;
+        if(commonPartialStart) firstForPeriod=pointAtOrBefore(pts,commonPartialStart);
+        if(!firstForPeriod) firstForPeriod=pts[0];
+        if(firstForPeriod) {
+          a={value:firstForPeriod.v,point:firstForPeriod,method:'Teilmonat ab erstem verfügbaren Messwert'};
+          monthPartial=true;
+        }
+      }
+      if((!b || (isCurrent && live[id]==null)) && pts.length) {
+        const last=pts[pts.length-1];
+        b={value:last.v,point:last,method:'Teilmonat bis letztem verfügbaren Messwert'};
+        monthPartial=true;
+      }
+      if(!a || !b) { values.push(null); continue; }
+      const delta=b.value-a.value;
+      values.push(delta < -0.001 ? null : Math.max(0,delta));
+    }
+
+    const [y,im,ex]=values;
+    if(monthPartial && values.some(v=>v!=null)) labels.push(monthLabel(start)+'*');
+    else labels.push(monthLabel(start));
+    yields.push(y); imports.push(im); exports.push(ex);
+    if(y==null||im==null||ex==null) autarkies.push(null);
     else {
-      const consumption=Math.max(0,y.value+im.value-ex.value);
-      const selfUse=Math.max(0,y.value-ex.value);
-      autarkies.push(consumption>0?Math.min(100,selfUse/consumption*100):0);
+      const use=Math.max(0,y+im-ex), selfUse=Math.max(0,y-ex);
+      autarkies.push(use>0?Math.min(100,selfUse/use*100):0);
     }
   }
   updateBarChart(labels,yields,imports,exports,autarkies);
